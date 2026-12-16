@@ -213,6 +213,8 @@ final class AppModel {
     private(set) var sendKeystroke: SendKeystroke?
     var recordingDuration: TimeInterval = 0
     var history: [Transcript] = []
+    /// History days the user opened or closed, by start of day; kept while the app runs.
+    var historyToggledDays: Set<Date> = []
     var vocabulary: [VocabularyEntry] = []
     var settings = AppSettings()
     var notesCLICatalogs: [NotesCLI: NotesCLICatalog] = [:]
