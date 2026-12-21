@@ -221,6 +221,7 @@ final class AppModel {
             case (true, false): mediaPauser.resume()
             default: break
             }
+            if !phase.holdsMicrophone, isExtendedRecording { isExtendedRecording = false }
             onPresentationChange?()
         }
     }
@@ -256,6 +257,8 @@ final class AppModel {
     /// The keystroke finishing the dictation now would post after pasting; nil leaves the text unsent.
     private(set) var sendKeystroke: SendKeystroke?
     var recordingDuration: TimeInterval = 0
+    /// Flips once after `DictationLimits.extendedRecordingDuration` so waveform animations can throttle without observing `recordingDuration` every second.
+    var isExtendedRecording = false
     var history: [Transcript] = []
     @ObservationIgnored private var unsavedDictationIDs: Set<UUID> = []
     var vocabulary: [VocabularyEntry] = []
@@ -989,11 +992,11 @@ final class AppModel {
         saveSettings()
     }
 
-    /// Rechecks in the background which keystroke the target's focused field would take, at most once a second and one
+    /// Rechecks in the background which keystroke the target's focused field would take, at most once per `minimumInterval` and one
     /// check at a time, since Terminal and iTerm2 are asked through Apple Events.
-    private func refreshTargetAcceptance() {
+    private func refreshTargetAcceptance(minimumInterval: Duration) {
         guard settings.sendsAfterPaste, let app = targetApplication else { return }
-        if let check = acceptanceCheck, check.task != nil || check.started.duration(to: .now) < .seconds(1) { return }
+        if let check = acceptanceCheck, check.task != nil || check.started.duration(to: .now) < minimumInterval { return }
         let token = generation
         let settings = settings
         acceptanceCheck = (.now, Task { [weak self] in
@@ -1276,6 +1279,7 @@ final class AppModel {
         partialTranscript = ""
         liveTranscript = LiveTranscript()
         recordingDuration = 0
+        isExtendedRecording = false
         remindedHour = 0
         let model = selectedModel
         let live = model.engine == .parakeet ? LiveTranscriber() : nil
@@ -1287,12 +1291,17 @@ final class AppModel {
                 self.liveTranscript = digits ? transcript.writingNumbersAsDigits(language: language) : transcript
             }
         }
+        live?.onSampleLimit = { [weak self] in
+            guard let self, self.generation == token else { return }
+            self.recorder.stopLiveTap()
+        }
         pieceEdits?.tasks.values.forEach { $0.cancel() }
         pieceEdits = nil
         live?.beginBuffering()
         self.live = live
         var onSamples: (@Sendable ([Float]) -> Void)?
         if let live { onSamples = { samples in Task { @MainActor in live.append(samples) } } }
+        let maxDuration = settings.maximumRecordingDuration.duration
         // API dictation uploads finished pieces while the user speaks; the buffer keeps capture order without hopping threads.
         let liveAudio = model.connection?.api == .openAICompatible ? LiveAudioBuffer() : nil
         if let liveAudio {
@@ -1319,7 +1328,7 @@ final class AppModel {
                 if let liveAudio, let api = self.provider as? APISpeechProvider, self.preparedModelID == model.id {
                     api.beginLiveUpload(liveAudio, language: self.settings.language == "auto" ? nil : self.settings.language)
                 }
-                try await self.recorder.start(onSamples: onSamples)
+                try await self.recorder.start(maximumDuration: maxDuration, onSamples: onSamples)
                 let url = await website?.value
                 try Task.checkCancellation()
                 guard self.generation == token else { return }
@@ -1339,12 +1348,20 @@ final class AppModel {
                 self.warmUpNotesModel(token: token)
                 self.startLivePreview(live, model: model, token: token)
                 let started = Date()
+                var lastRecordedSecond = -1
                 self.ticker = Task { [weak self] in
                     while !Task.isCancelled {
-                        try? await Task.sleep(for: .milliseconds(100))
+                        let elapsed = Date().timeIntervalSince(started)
+                        let extended = elapsed >= DictationLimits.extendedRecordingDuration
+                        try? await Task.sleep(for: extended ? .seconds(1 - elapsed.truncatingRemainder(dividingBy: 1)) : .milliseconds(100))
                         guard !Task.isCancelled, let self, self.generation == token else { return }
-                        self.advanceRecording(to: Date().timeIntervalSince(started))
-                        self.refreshTargetAcceptance()
+                        let currentElapsed = Date().timeIntervalSince(started)
+                        let wholeSecond = Int(currentElapsed)
+                        if wholeSecond != lastRecordedSecond {
+                            lastRecordedSecond = wholeSecond
+                            self.advanceRecording(to: currentElapsed)
+                        }
+                        self.refreshTargetAcceptance(minimumInterval: extended ? .seconds(10) : .seconds(1))
                         self.updateSendKeystroke()
                     }
                 }
@@ -1361,6 +1378,8 @@ final class AppModel {
 
     func advanceRecording(to duration: TimeInterval) {
         recordingDuration = duration
+        let extended = duration >= DictationLimits.extendedRecordingDuration
+        if isExtendedRecording != extended { isExtendedRecording = extended }
         let hour = DictationLimits.reminderHour(after: duration)
         guard hour > remindedHour else { return }
         remindedHour = hour
@@ -1368,7 +1387,8 @@ final class AppModel {
         let finish = isHeldSession
             ? L10n.tr("Release %@ to finish.", activeTriggerName)
             : L10n.tr("Press %@ to finish.", activeTriggerName)
-        ToastWindow.shared.show(Toast(title: L10n.tr("Still recording"), message: hour == 1 ? L10n.tr("1h so far. %@ It stops by itself at about %@h.", finish, String(Int(limit / 3600))) : L10n.tr("%@h so far. %@ It stops by itself at about %@h.", String(hour), finish, String(Int(limit / 3600))), systemImage: "waveform"))
+        let limitLabel = Self.formattedLimit(limit)
+        ToastWindow.shared.show(Toast(title: L10n.tr("Still recording"), message: hour == 1 ? L10n.tr("1h so far. %@ It stops by itself at about %@.", finish, limitLabel) : L10n.tr("%@h so far. %@ It stops by itself at about %@.", String(hour), finish, limitLabel), systemImage: "waveform"))
     }
 
     /// Finishes a recording whose file can't safely grow any longer; what was captured transcribes as usual.
@@ -1377,7 +1397,11 @@ final class AppModel {
         let limit = recorder.maximumDuration
         finishRecording()
         guard startsServices, let limit else { return }
-        ToastWindow.shared.show(Toast(title: L10n.tr("Recording stopped"), message: L10n.tr("It reached the limit of about %@ hours. Transcribing what was captured.", String(Int(limit / 3600))), systemImage: "stop.circle"))
+        ToastWindow.shared.show(Toast(title: L10n.tr("Recording stopped"), message: L10n.tr("It reached the limit of %@. Transcribing what was captured.", Self.formattedLimit(limit)), systemImage: "stop.circle"))
+    }
+
+    private static func formattedLimit(_ duration: TimeInterval) -> String {
+        Duration.seconds(duration.rounded()).formatted(.units(allowed: [.hours, .minutes], width: .wide, maximumUnitCount: 2).locale(L10n.locale))
     }
 
     /// Runs preview passes once the warm-up load has finished; it never starts a load itself.
@@ -1430,6 +1454,7 @@ final class AppModel {
     }
 
     private func endLivePreview() {
+        recorder.stopLiveTap()
         live?.cancel()
         live = nil
         liveTranscript = LiveTranscript()
